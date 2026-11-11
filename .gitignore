@@ -32,6 +32,12 @@ fitness_management/frontend/dist/
 # 数据库导出里含真实 password_hash，不能进仓库
 *.sql
 
+# ===== 本地 Redis 运行文件（Windows 版二进制，仅本机用来起服务，不进仓库）=====
+.redis/
+
+# ===== git filter-branch / 历史改写留下的临时目录 =====
+.git-rewrite/
+
 # ===== 操作系统 =====
 .DS_Store
 Thumbs.db

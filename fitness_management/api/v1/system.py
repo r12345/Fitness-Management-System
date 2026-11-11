@@ -6,6 +6,7 @@ from fastapi import Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .router import system_router
+from ...core.cache import status as cache_status
 from ...core.database import get_db
 from ...core.security import require_roles
 from ...crud.system import get_config_system, update_config_system, get_system_logs, get_system_dicts, \
@@ -73,6 +74,19 @@ async def get_system_log_filter_meta(
     写死的那份和库里实际存的值对不上时，用户一选就查空，还看不出是为什么。
     """
     return success_response(data=await get_log_meta(db))
+
+
+@system_router.get("/dicts")
+@system_router.get("/cache/status")
+async def get_cache_runtime_status(
+    current_user: User = Depends(require_roles("admin")),
+):
+    """缓存与分布式锁的运行状态（仅超级管理员）。
+
+    加了 Redis 之后，「到底有没有生效」不该靠猜：这里直接给出连没连上、
+    当前有多少个 key、命中率、是否处于熔断降级（Redis 挂了会自动退回进程内实现）。
+    """
+    return success_response(data=await cache_status())
 
 
 @system_router.get("/dicts")

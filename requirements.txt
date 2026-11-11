@@ -17,4 +17,7 @@ pydantic==2.13.4
 pydantic-settings==2.15.0
 passlib==1.7.4
 python-jose[cryptography]==3.5.0
+# Redis：缓存 / 分布式锁 / 登录限流。缺失时 core/cache.py 会自动降级为进程内实现，
+# 服务仍能启动，所以它不算硬依赖。
+redis==8.1.0
 python-dotenv==1.2.3

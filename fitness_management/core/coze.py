@@ -37,6 +37,9 @@ from typing import Optional
 
 from jose import jwt
 
+from .cache import delete_prefix as cache_delete_prefix
+from .cache import get_json as cache_get_json
+from .cache import set_json as cache_set_json
 from .config import settings
 
 logger = logging.getLogger(__name__)
@@ -45,8 +48,12 @@ GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 # 扣子侧规定 JWT 自身的有效期不需要很长，10 分钟足够走完换取流程
 JWT_TTL_SECONDS = 600
 
-# session_name -> (access_token, 过期时间戳)
-_cache: dict[str, tuple[str, float]] = {}
+# access_token 缓存键：每个 session_name 一个，彼此不共享。
+# 放在 Redis 而不是进程内的字典里，是为了「重启服务不用重新换」和
+# 「多 worker 之间共享」—— 换一次要发一次外部 HTTP，还得签一次 RS256。
+_TOKEN_CACHE_KEY = "coze:access_token:{}"
+# 留出 2 分钟余量：避免在边界上把「马上要过期」的令牌发给前端
+_TOKEN_REFRESH_MARGIN = 120
 
 
 class CozeError(RuntimeError):
@@ -170,14 +177,25 @@ async def issue_access_token(session_name: str) -> tuple[str, int]:
     """取（或复用）某个 session_name 的 access_token。
 
     :returns: ``(access_token, 剩余有效秒数)``
+
+    命中缓存就不再去扣子换一次 —— 那是一次外部 HTTP（15 秒超时），
+    还会顺带签一个 RS256。缓存落在 Redis 里（连不上时自动退回进程内），
+    服务重启后不必重新换热好的令牌。
     """
     if not is_configured():
         raise CozeError(describe_missing())
 
-    cached = _cache.get(session_name)
+    cache_key = _TOKEN_CACHE_KEY.format(session_name)
     now = time.time()
-    if cached and cached[1] - now > 120:  # 留 2 分钟余量，避免边界上拿到刚过期的
-        return cached[0], int(cached[1] - now)
+
+    cached = await cache_get_json(cache_key)
+    if cached:
+        try:
+            remain = float(cached.get("expires_at") or 0) - now
+        except (TypeError, ValueError):
+            remain = 0
+        if remain > _TOKEN_REFRESH_MARGIN:
+            return str(cached.get("token")), int(remain)
 
     data = await asyncio.to_thread(_exchange_access_token, sign_jwt(session_name))
     token = data.get("access_token")
@@ -188,11 +206,19 @@ async def issue_access_token(session_name: str) -> tuple[str, int]:
     expires_in = data.get("expires_in")
     expires_at = float(expires_in) if expires_in and float(expires_in) > now else now + settings.COZE_TOKEN_TTL_SECONDS
 
-    _cache[session_name] = (token, expires_at)
-    logger.info("已为 session_name=%s 签发扣子访问令牌，剩余 %ds", session_name, int(expires_at - now))
-    return token, int(expires_at - now)
+    remain = int(expires_at - now)
+    # 缓存时长要扣掉刷新余量；剩余时间本来就不够余量时给 1 秒，
+    # 相当于「这次不缓存」—— 不能写下比令牌实际寿命还长的 TTL。
+    ttl = max(remain - _TOKEN_REFRESH_MARGIN, 1)
+    await cache_set_json(
+        cache_key,
+        {"token": token, "expires_at": expires_at},
+        ttl=ttl,
+    )
+    logger.info("已为 session_name=%s 签发扣子访问令牌，剩余 %ds", session_name, remain)
+    return token, remain
 
 
-def clear_cache() -> None:
-    """配置变更后手动清缓存（测试用）。"""
-    _cache.clear()
+async def clear_cache() -> None:
+    """清掉所有已缓存的令牌（配置变更 / 联调排查时用）。"""
+    await cache_delete_prefix(_TOKEN_CACHE_KEY.split("{}")[0])

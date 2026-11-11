@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from fitness_management.models import Appointment, Coach, ConsumeRecord, Course, Member, Schedule
 from fitness_management.schemas.appointment import AppointmentCreate
+from fitness_management.core.cache import LockTimeout
+from fitness_management.core.cache import lock as cache_lock
 from fitness_management.crud.course import get_booked_count
 from fitness_management.crud.member import sync_card_statuses
 from fitness_management.utils.status import (
@@ -278,6 +280,14 @@ async def create_appointment(
     但状态落成「待预约」（不占名额、不能签到），等前台在「处理冲突」里决定
     是转成「已预约」还是「已取消」。直接 400 的话会员连下单的机会都没有，
     前台也就看不到「这个人想上两节课」这件事。
+
+    **名额判定与写入放在同一把分布式锁里**：原来是「先查占用数、再插入」两步，
+    中间没有任何互斥，两个并发请求都会读到「还有名额」—— 容量 1 的课能被约进两个人
+    （实测 5 个会员同时抢，2 条都写成了「已预约」）。锁按课程维度加，互相抢同一门课的
+    请求才会排队，不同课程互不影响。
+
+    锁内必须自己 commit：锁一释放，下一个请求立刻会重新数占用数，
+    如果此刻本事务还没提交，它读到的仍是旧值 —— 锁等于白加。
     """
     final_member_id = member_id if member_id is not None else data.member_id
 
@@ -300,43 +310,60 @@ async def create_appointment(
     if course.status in ("已下架", "已满员", "停课", "取消", "关闭"):
         raise HTTPException(status_code=400, detail=f"课程当前状态为「{course.status}」，不可预约")
 
-    # 课程未满员，团课看 max_count，私教看 capacity。
-    # 用实际占用名额数，不用 course.booked_count 那一列 —— 它是增删时 ±1 维护出来的
-    # 派生值，历史数据里已经和真实预约数对不上（库里课程 2 写着 1，实际占着 7 个名额），
-    # 拿它判满员会让已经满了的课继续放人进来。判重的口径与 member_center 的课表一致。
-    capacity = course.max_count or course.capacity
-    booked = await get_booked_count(db, course.id)
-    if capacity and booked >= capacity:
-        raise HTTPException(status_code=400, detail="课程已满员")
-
-    # 同一会员同一时段：撞车就落成「待预约」，不撞车才是正常的「已预约」
+    # 同一会员同一时段：撞车就落成「待预约」，不撞车才是正常的「已预约」。
+    # 这一步只跟这个会员有关，不涉及课程名额，放在锁外做，锁内的时间越短越好。
     conflicted = await _member_slot_conflict(
         db, final_member_id, data.appointment_time, course.duration
     )
 
-    appointment = Appointment(
-        member_id=final_member_id,
-        course_id=course.id,
-        appointment_time=data.appointment_time,
-        status=PENDING if conflicted else BOOKED,
-        checked_in=False,
-    )
-    # 关联教练排课：按「同一课程 + 同一日期 + 同一时间」找到那一次课，
-    # 会员预约视图即可同步排课的时间 / 地点 / 状态（教练改排课后也会跟着变）。
-    linked = await db.scalar(
-        select(Schedule).where(
-            Schedule.course_id == course.id,
-            Schedule.schedule_date == data.appointment_time.date(),
-            Schedule.start_time == data.appointment_time.time(),
-        )
-    )
-    if linked is not None:
-        appointment.schedule_id = linked.id
-    db.add(appointment)
-    # 占用课程名额：「待预约」是冲突待处理，还没占到席位，先不 +1
-    if not conflicted:
-        _apply_quota(course, 1)
-    await db.flush()
+    # 课程未满员：团课看 max_count，私教看 capacity。
+    # 用实际占用名额数，不用 course.booked_count 那一列 —— 它是增删时 ±1 维护出来的
+    # 派生值，历史数据里已经和真实预约数对不上（库里课程 2 写着 1，实际占着 7 个名额），
+    # 拿它判满员会让已经满了的课继续放人进来。判重的口径与 member_center 的课表一致。
+    capacity = course.max_count or course.capacity
+    try:
+        async with cache_lock(f"booking:course:{course.id}", ttl=10.0, wait=3.0):
+            # 先结束当前事务，再数名额 —— 这一步不能省。
+            # MySQL 默认 REPEATABLE READ，本请求开头读会员、读课程时就已经建立了快照，
+            # 锁内如果沿用同一个快照来 count，看到的永远是「上一个持锁者提交之前」的数据，
+            # 5 个人同时抢 1 个名额会全部成功（实测过）。commit 之后新开的事务才拿得到
+            # 别人刚提交的预约。提交时机也因此必须在锁内。
+            await db.commit()
+            booked = await get_booked_count(db, course.id)
+            if capacity and booked >= capacity:
+                raise HTTPException(status_code=400, detail="课程已满员")
+
+            appointment = Appointment(
+                member_id=final_member_id,
+                course_id=course.id,
+                appointment_time=data.appointment_time,
+                status=PENDING if conflicted else BOOKED,
+                checked_in=False,
+            )
+            # 关联教练排课：按「同一课程 + 同一日期 + 同一时间」找到那一次课，
+            # 会员预约视图即可同步排课的时间 / 地点 / 状态（教练改排课后也会跟着变）。
+            linked = await db.scalar(
+                select(Schedule).where(
+                    Schedule.course_id == course.id,
+                    Schedule.schedule_date == data.appointment_time.date(),
+                    Schedule.start_time == data.appointment_time.time(),
+                )
+            )
+            if linked is not None:
+                appointment.schedule_id = linked.id
+            db.add(appointment)
+            # 占用课程名额：「待预约」是冲突待处理，还没占到席位，先不 +1。
+            # 直接用锁内数出来的 booked 写回，不用 booked_count ±1 ——
+            # 后者在并发下会互相覆盖，越算越偏。
+            if not conflicted:
+                course.booked_count = booked + 1
+            await db.flush()
+            await db.commit()
+    except LockTimeout:
+        raise HTTPException(
+            status_code=409, detail="当前预约人数较多，请稍后重试"
+        ) from None
+
     return appointment, member, course
 
 

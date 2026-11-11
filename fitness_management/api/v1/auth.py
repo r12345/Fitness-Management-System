@@ -1,7 +1,9 @@
 """登录、退出、密码重置与个人信息接口。"""
-from fastapi import Depends
+from fastapi import Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from fitness_management.core.cache import count, incr, reset, ttl_of
+from fitness_management.core.config import settings
 from fitness_management.crud.user import check_user_exists, register_user, login_user, get_role_id, \
     change_password
 from fitness_management.crud.system import write_system_log
@@ -17,15 +19,33 @@ from ...utils.res import success_response
 
 @user_router.post('/login/')
 async def login(user_info:AuthRequest,db=Depends(get_db)):
+    # 失败次数限制：原来没有任何防护，可以拿一个账号无限次试密码。
+    # 计数键带上身份，同一个手机号在「会员」和「教练」下各算各的 —— 否则
+    # 一处被锁会把另一处也连坐（会员和教练可能是同一个手机号）。
+    guard_key = f"login:fail:{user_info.role}:{user_info.username.strip()}"
+    if await count(guard_key) >= settings.LOGIN_FAIL_LIMIT:
+        remain = await ttl_of(guard_key) or settings.LOGIN_FAIL_WINDOW_SECONDS
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"该账号连续登录失败 {settings.LOGIN_FAIL_LIMIT} 次，"
+                f"请 {(remain + 59) // 60} 分钟后再试"
+            ),
+        )
+
     # 检查用户是否存在
     flag1 = await check_user_exists(user_info.username, db)
 
     if flag1 is False:
+        await incr(guard_key, settings.LOGIN_FAIL_WINDOW_SECONDS)
         return {"message": "用户不存在"}
     # 登录用户
     user = await login_user(user_info, db)
     if user is None:
+        await incr(guard_key, settings.LOGIN_FAIL_WINDOW_SECONDS)
         return {"message": "密码错误或身份错误"}
+    # 登录成功就把失败计数清掉：偶尔记错密码不该影响下次登录
+    await reset(guard_key)
     token = create_access_token(subject=str(user.id))
     role_id = await get_role_id(user, db)
     # 登录也要进操作日志。记在这里而不是中间件里，是因为登录失败时本接口同样返回

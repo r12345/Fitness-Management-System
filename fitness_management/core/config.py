@@ -14,9 +14,25 @@ class Settings(BaseSettings):
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
-    REDIS_URL: str = "redis://127.0.0.1:6379/0"
     # 头像存储目录
     UPLOAD_DIR: str = "./uploads"
+
+    # ---------- Redis：缓存 / 分布式锁 / 限流 ----------
+    # 这三项能力都带降级（见 core/cache.py）：连不上 Redis 时自动退回进程内实现，
+    # 服务照常可用。REDIS_URL 留空或 REDIS_ENABLED=false 可强制只用进程内实现。
+    REDIS_URL: str = "redis://127.0.0.1:6379/0"
+    REDIS_ENABLED: bool = True
+    # 所有 key 的统一前缀，避免和同一台 Redis 上的其它项目撞名
+    REDIS_KEY_PREFIX: str = "gym:"
+    # 单次命令超时（秒）。取小值是为了「Redis 挂了也别拖慢接口」，
+    # 真要存大对象时按需调大。
+    REDIS_TIMEOUT: float = 0.5
+    # 一次连接失败后，多少秒内不再尝试 Redis、直接走进程内实现
+    REDIS_BREAKER_SECONDS: float = 10.0
+
+    # 登录失败限流：同一「身份 + 账号」在窗口期内失败多少次后锁住
+    LOGIN_FAIL_LIMIT: int = 8
+    LOGIN_FAIL_WINDOW_SECONDS: int = 300
 
     # ---------- 扣子（Coze）AI 助手 ----------
     # 智能体 ID。默认值就是当前项目在用的那个，一般不用改。

@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from fitness_management.core.cache import close_cache, init_cache
 from fitness_management.core.database import AsyncSessionLocal
 from fitness_management.crud.coach_panel import sync_course_schedules, sync_schedule_statuses
 from fitness_management.crud.member import sync_card_statuses
@@ -30,7 +31,11 @@ async def lifespan(app: FastAPI):
     教练工作台排课），但启动这一次能保证库里本身就是干净的——历史上留下的
     「到期日 2099 年却标着过期」「9 月的课状态还写着 normal」这类脏数据，一开机就归位。
     生成要排在状态归正之前：新排好的课还没做过状态判定。
+
+    Redis 连接也在这里建立：连不上不影响启动（缓存与锁会自动降级到进程内实现），
+    只是打一条 warning，免得演示环境没装 Redis 就起不来服务。
     """
+    await init_cache()
     try:
         async with AsyncSessionLocal() as session:
             created = await sync_course_schedules(session)
@@ -44,4 +49,7 @@ async def lifespan(app: FastAPI):
     except Exception:
         # 同步失败不应该拦住服务启动
         logger.exception("启动同步失败")
-    yield
+    try:
+        yield
+    finally:
+        await close_cache()
