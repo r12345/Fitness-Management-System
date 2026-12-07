@@ -19,6 +19,7 @@ from .appointment import Appointment
 from .training import TrainPlan, CheckinRecord, ExerciseRecord
 from .equipment import Equipment,Repair,MaintenanceRecord
 from .reception import Reception
+from .audit import AuditRun, AuditFinding
 
 
 

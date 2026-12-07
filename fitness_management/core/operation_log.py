@@ -5,15 +5,20 @@
 项目里有 40 个写接口、散在 13 个模块里。手写意味着每加一个接口都可能漏记，
 而且「漏没漏」没人一眼看得出来。中间件只有一处，覆盖现在和将来的所有写操作。
 
-几个刻意的取舍：
+记什么、不记什么，是几个刻意的取舍：
 
 * **只记写操作**（POST/PUT/PATCH/DELETE），GET 不记。查询不改变任何数据，
   记进来只会把日志刷成流水账，真要找「谁动了东西」时反而被淹没。
-* **只记成功的**（2xx）。被 400/403 拦下的请求没改到任何数据，
-  记成「已操作」是误导。
+* **成功的记，越权的也记，业务校验失败的不记。** 2026-11-30 之前这里只记 2xx，
+  于是「前台试图删除教练被 403 挡下」这种事在库里一点痕迹都没有 ——
+  被挡下不代表没发生，恰恰是权限试探最该留下的证据。现在 403 也入库，
+  用 ``result='denied'`` 区分，面向人的日志页仍默认只看成功（见 crud/system.py）。
+  不记 400/422：填错必填项、会员卡过期不能约课，这些是正常使用的一部分，
+  记了只会把真正的异常埋掉。401 也不记 —— 那是 token 过期，且根本解不出操作人
+  （见 ``_resolve_actor``），记下来只是一堆无主的噪音。
 * **登录在接口里单独记**（见 ``api/v1/auth.py``）。登录失败时它也返回 HTTP 200
   （响应体是 ``{"message": "密码错误或身份错误"}``），中间件只看状态码分不出成败，
-  记在接口里才准。
+  记在接口里才准；成功和失败都要留，失败那条是爆破检测的原料。
 * **写日志失败绝不影响业务请求**。整段包在 try 里，出错只留一条服务端日志。
 
 实现上用到三个 Starlette 的细节（本仓库 Starlette 1.6 实测可用）：
@@ -45,6 +50,14 @@ MAX_BODY_BYTES = 64 * 1024
 
 # 登录在接口里单独记，这里排除掉，免得一个动作两条记录
 EXCLUDED_ROUTES = frozenset({("POST", "/api/v1/auth/login/")})
+
+# HTTP 状态码 → 落库的 result。
+# 不在这张表里的（400/404/409/422、以及 401）一律不入库，理由见模块顶部。
+_RESULT_BY_STATUS = {
+    "success": (200, 201, 202, 204),
+    "denied": (403,),
+    "error": (500, 502, 503, 504),
+}
 
 # 规则表： (HTTP 方法, 路由模板) -> (日志类型, 动作名, 从请求体里顺带记下的字段)
 # 路由模板取自 FastAPI 自己登记的 path（尾斜杠要跟装饰器写法一致，如 /courses/ 与 /coaches）
@@ -153,9 +166,54 @@ _MODULE_LABELS = {
 _METHOD_ACTIONS = {"POST": "新增", "PUT": "修改", "PATCH": "修改", "DELETE": "删除"}
 _LOG_TYPE_BY_METHOD = {"POST": "create", "PUT": "update", "PATCH": "update", "DELETE": "delete"}
 
+# 路由里的资源段 → 写进 sys_log.target_type 的标识。
+# 用「模板里最后一个能识别的非动作段」来判定，所以 /coach-panel/schedules/{id}
+# 落到 schedule、/coach-panel/plans/{id} 落到 plan —— 比只看模块名准得多。
+# 规则表没登记的新路由也能自动落到某个类型，不会因为「忘了加一行」就丢信息。
+_RESOURCE_TYPES = {
+    "coaches": "coach",
+    "coach-panel": "coach",
+    "members": "member",
+    "member_center": "member",
+    "courses": "course",
+    "appointments": "appointment",
+    "schedules": "schedule",
+    "plans": "plan",
+    "students": "member",
+    "equipment": "equipment",
+    "maintenance": "maintenance_record",
+    "repair": "repair_record",
+    "records": "exercise_record",
+    "checkin": "checkin_record",
+    "consumption": "consume_record",
+    "staff": "staff",
+    "account": "account",
+    "config": "config",
+    "dicts": "dict",
+    "logs": "log",
+    "auth": "account",
+}
+
+# 这些段是「动作」而不是「对象」，遇到就往前再看一层
+_ACTION_SEGMENTS = frozenset({"profile", "renew", "status", "toggle", "resolve", "password", "register", "leave"})
+
+# 请求体外键 → target_type（路径里没有编号的新增接口靠它定位）
+_FIELD_TARGET_TYPES = {
+    "member_id": "member",
+    "course_id": "course",
+    "schedule_id": "schedule",
+    "coach_id": "coach",
+    "plan_id": "plan",
+    "equipment_id": "equipment",
+    "staff_id": "staff",
+    "user_id": "account",
+    "appointment_id": "appointment",
+    "checkin_id": "checkin_record",
+}
+
 
 class OperationLogMiddleware(BaseHTTPMiddleware):
-    """拦截写操作，成功后记一条操作日志。"""
+    """拦截写操作，按结果记一条操作日志。"""
 
     async def dispatch(self, request: Request, call_next):
         # 先按「方法 + 前缀」粗筛：不值得记的请求连 body 都不读
@@ -168,12 +226,18 @@ class OperationLogMiddleware(BaseHTTPMiddleware):
         # 业务异常交给上层异常处理器，这里不插手也不记日志
         response = await call_next(request)
 
-        if capture and 200 <= response.status_code < 300:
-            try:
-                await self._record(request, body)
-            except Exception:
-                # 日志是旁路功能，绝不能因为它写不进去就把正常业务搞挂
-                logger.exception("操作日志写入失败（本次请求不受影响）")
+        if not capture:
+            return response
+
+        result = _classify(response.status_code)
+        if result is None:
+            return response
+
+        try:
+            await self._record(request, body, result, response.status_code)
+        except Exception:
+            # 日志是旁路功能，绝不能因为它写不进去就把正常业务搞挂
+            logger.exception("操作日志写入失败（本次请求不受影响）")
         return response
 
     @staticmethod
@@ -199,7 +263,9 @@ class OperationLogMiddleware(BaseHTTPMiddleware):
             return None
         return parsed if isinstance(parsed, dict) else None
 
-    async def _record(self, request: Request, body: Optional[dict]) -> None:
+    async def _record(
+        self, request: Request, body: Optional[dict], result: str, status_code: int
+    ) -> None:
         # 路由模板只有路由命中后才有；307 尾斜杠跳转、404 这些都拿不到，正好跳过
         route = request.scope.get("route")
         template = getattr(route, "path", None)
@@ -223,12 +289,83 @@ class OperationLogMiddleware(BaseHTTPMiddleware):
             logger.warning("写操作无法确定操作人，未记日志：%s %s", request.method, template)
             return
 
+        target_type, target_id = _target_of(template, path_params, body)
+
         await _write_log(
             log_type=log_type,
             role=role,
             user=username,
-            content=_build_content(label, detail, body or {}, path_params),
+            content=_build_content(label, detail, body or {}, path_params, result),
+            result=result,
+            target_type=target_type,
+            target_id=target_id,
+            ip=_client_ip(request),
+            extra={
+                "method": request.method,
+                "path": template,
+                "status": status_code,
+                # 只记提交了哪些字段名，不记值 —— 日志不是请求体的副本
+                "fields": sorted(body.keys()) if body else [],
+            },
         )
+
+
+def _classify(status_code: int) -> Optional[str]:
+    """状态码 → result；返回 None 表示这次请求不该入库。"""
+    for name, codes in _RESULT_BY_STATUS.items():
+        if status_code in codes:
+            return name
+    return None
+
+
+def _client_ip(request: Request) -> Optional[str]:
+    """来源 IP。前面挂 Nginx 时取 X-Forwarded-For 的第一跳。"""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        # 形如 "1.2.3.4, 10.0.0.1"，第一跳是真实客户端
+        first = forwarded.split(",")[0].strip()
+        if first:
+            return first[:45]
+    client = request.client
+    return (client.host if client else None) or None
+
+
+def _target_of(
+    template: str, path_params: dict, body: Optional[dict]
+) -> tuple[Optional[str], Optional[int]]:
+    """这条日志动的是哪类对象的哪一个。
+
+    两级来源，先精确后兜底：
+      1. 路由模板里的资源段 + 路径参数（``/coaches/{coach_id}`` → coach, 5）；
+      2. 路径里没有编号的新增接口，退回请求体里的外键（``{"member_id": 7}`` → member, 7）。
+
+    路径参数优先：``/coaches/{coach_id}`` 的编号一定指的是被操作的那个教练，
+    而请求体里的 ``member_id`` 只是它的一个属性。
+    """
+    segments = [
+        s for s in template.strip("/").split("/")
+        if s and not s.startswith("{") and s not in ("api", "v1")
+    ]
+
+    target_type = None
+    for segment in reversed(segments):
+        if segment in _ACTION_SEGMENTS:
+            continue
+        mapped = _RESOURCE_TYPES.get(segment)
+        if mapped:
+            target_type = mapped
+            break
+
+    param = _single_path_param(path_params)
+    if isinstance(param, int) or (isinstance(param, str) and param.isdigit()):
+        return target_type, int(param)
+
+    # 路径里没有编号（新增接口），退回请求体里的第一个外键
+    for field, mapped in _FIELD_TARGET_TYPES.items():
+        value = (body or {}).get(field)
+        if isinstance(value, int):
+            return target_type or mapped, value
+    return target_type, None
 
 
 async def _resolve_actor(request: Request) -> Optional[tuple[str, str]]:
@@ -265,7 +402,18 @@ def _actor_from_body(body: Optional[dict]) -> tuple[str, Optional[str]]:
     return str(body.get("username") or ""), body.get("role")
 
 
-async def _write_log(*, log_type: str, role: Optional[str], user: str, content: str) -> None:
+async def _write_log(
+    *,
+    log_type: str,
+    role: Optional[str],
+    user: str,
+    content: str,
+    result: str,
+    target_type: Optional[str],
+    target_id: Optional[int],
+    ip: Optional[str],
+    extra: Optional[dict],
+) -> None:
     """用独立会话写日志。
 
     刻意不共用请求的会话：请求会话在响应生成阶段就结束/提交了，
@@ -273,38 +421,56 @@ async def _write_log(*, log_type: str, role: Optional[str], user: str, content: 
     """
     async with AsyncSessionLocal() as session:
         await write_system_log(
-            session, log_type=log_type, role=role, user=user, content=content
+            session,
+            log_type=log_type,
+            role=role,
+            user=user,
+            content=content,
+            result=result,
+            target_type=target_type,
+            target_id=target_id,
+            ip=ip,
+            extra=extra,
         )
         await session.commit()
 
 
-def _build_content(label: str, detail: Any, body: dict, path_params: dict) -> str:
+def _build_content(
+    label: str, detail: Any, body: dict, path_params: dict, result: str = "success"
+) -> str:
     """拼操作内容，形如「修改教练：第二」「删除排课：#12」「修改系统配置：地址」。
 
     详情优先取请求体里的字段（有名字就记名字，人一眼看得懂）；
     取不到就退回路径参数里的编号（至少能定位到是哪一条）。
+
+    被拒的操作加一个「尝试…（已拒绝）」的说法 —— 库里那一行代表的是
+    「有人试过」，不是「这件事发生了」，措辞必须让人分得清。
     """
     if detail == "config":
-        return f"{label}：{'、'.join(_config_fields(body))}"
+        text = f"{label}：{'、'.join(_config_fields(body))}"
+    else:
+        parts = []
+        for field in detail:
+            value = body.get(field)
+            if value in (None, ""):
+                continue
+            if field.endswith("_id"):
+                # 「5」看不出是会员还是课程，补上前缀写成「会员#5」
+                parts.append(f"{_FIELD_LABELS.get(field, '')}#{value}")
+            else:
+                parts.append(str(value))
 
-    parts = []
-    for field in detail:
-        value = body.get(field)
-        if value in (None, ""):
-            continue
-        if field.endswith("_id"):
-            # 「5」看不出是会员还是课程，补上前缀写成「会员#5」
-            parts.append(f"{_FIELD_LABELS.get(field, '')}#{value}")
-        else:
-            parts.append(str(value))
+        if not parts:
+            target = _single_path_param(path_params)
+            if target:
+                parts.append(f"#{target}")
+        text = label if not parts else f"{label}：{'、'.join(parts)}"
 
-    if not parts:
-        target = _single_path_param(path_params)
-        if target:
-            parts.append(f"#{target}")
-    if not parts:
-        return label
-    return f"{label}：{'、'.join(parts)}"
+    if result == "denied":
+        return f"尝试{text}（已拒绝）"
+    if result == "error":
+        return f"{text}（服务端异常）"
+    return text
 
 
 def _config_fields(body: dict) -> list[str]:

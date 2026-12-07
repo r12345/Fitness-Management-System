@@ -214,6 +214,7 @@ const NAV_ORDER = {
     { path: "/staff", label: "运营人员" },
     { path: "/courses", label: "课程与预约" },
     { path: "/equipment", label: "器材管理" },
+    { path: "/audit", label: "系统审计" },
     { path: "/system", label: "系统配置" },
     { path: "/appointments", label: "预约" }
   ],

@@ -2,7 +2,7 @@
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import DateTime, String, Text, func
+from sqlalchemy import JSON, DateTime, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from . import Base
@@ -57,6 +57,15 @@ class SystemLog(Base):
 
     ``user`` 存的是**登录账号**（不是姓名）。姓名靠账号去 sys_user 关联出来，
     这样账号改名换姓也不怕日志跟着失真。
+
+    ``result`` 是审计模块加的一列，用来回答「这次操作到底成没成」——
+    加之前只有成功的写操作才入库，被拒的越权尝试一条都留不下来，
+    事后想查「谁在试探」无从查起。现在失败也入库，靠 result 区分，
+    面向人的日志页仍默认只看 ``success``（见 crud/system.py:get_system_logs）。
+
+    ``target_type`` / ``target_id`` 把「改了什么」从 content 那句中文里提出来，
+    变成可以直接聚合的列 —— 否则「最近谁动过教练表」只能靠字符串匹配。
+    历史行这两列为空，由审计链路从 content 回填（见 core/audit/events.py）。
     """
 
     __tablename__ = "sys_log"
@@ -69,6 +78,24 @@ class SystemLog(Base):
     )
     user: Mapped[str] = mapped_column(String(64), nullable=False, comment="操作人登录账号")
     content: Mapped[str] = mapped_column(Text, nullable=False, comment="操作内容")
+    result: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        server_default="success",
+        comment="结果：success成功 denied被拒 failed失败 error异常",
+    )
+    target_type: Mapped[Optional[str]] = mapped_column(
+        String(32),
+        nullable=True,
+        comment="操作对象类型：coach/member/course/appointment/schedule/config/dict/account",
+    )
+    target_id: Mapped[Optional[int]] = mapped_column(
+        Integer, nullable=True, comment="操作对象编号"
+    )
+    ip: Mapped[Optional[str]] = mapped_column(String(45), nullable=True, comment="来源IP")
+    extra: Mapped[Optional[dict]] = mapped_column(
+        JSON, nullable=True, comment="附加上下文（只记字段名与影响面，不记值）"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime,
         nullable=False,

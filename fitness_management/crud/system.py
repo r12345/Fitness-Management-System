@@ -52,15 +52,33 @@ async def update_config_system(system_config: SystemConfigRequest, db: AsyncSess
 
 
 async def write_system_log(db: AsyncSession, *, log_type: str, role: str | None,
-                           user: str, content: str) -> None:
+                           user: str, content: str,
+                           result: str = "success",
+                           target_type: str | None = None,
+                           target_id: int | None = None,
+                           ip: str | None = None,
+                           extra: dict | None = None) -> None:
     """往当前会话里加一条操作日志，**提交由调用方负责**。
 
     不在这里 commit 是有意的：
     - 登录接口要和「签发 Token」同一次事务（见 api/v1/auth.py）；
     - 中间件自己开独立会话，写完自己提交（见 core/operation_log.py）。
     两边共用一个写入函数，字段就不会各写各的。
+
+    ``result`` 之后的四个字段都是「可以不传」的：登录留痕、历史调用点
+    都只关心前五个参数，默认值让它们照原样工作。
     """
-    db.add(SystemLog(log_type=log_type, role=role, user=user, content=content))
+    db.add(SystemLog(
+        log_type=log_type,
+        role=role,
+        user=user,
+        content=content,
+        result=result,
+        target_type=target_type,
+        target_id=target_id,
+        ip=ip,
+        extra=extra,
+    ))
 
 
 async def get_system_logs(log_type: str | None,
@@ -81,8 +99,12 @@ async def get_system_logs(log_type: str | None,
        选「结束日期 = 今天」反而查不到今天任何一条。改成「次日零点之前」。
     3. **操作人只能精确匹配**：输入框叫「操作人」，输一半名字查不到东西。
        改为模糊匹配，并且账号和姓名都能搜。
+
+    只返回 ``result='success'``：这个页面回答的是「谁改了什么」，
+    被拒绝的越权尝试（``denied``）没有改变任何数据，混进来会让「操作记录」说谎。
+    那些行留给审计模块（crud/audit.py），在那边它们是证据而不是操作。
     """
-    conditions = []
+    conditions = [SystemLog.result == "success"]
     if log_type:
         conditions.append(SystemLog.log_type == log_type)
     if role:
@@ -136,14 +158,19 @@ async def get_log_meta(db: AsyncSession):
     类型不是写死的清单 —— 原来前端把选项写死成 login/config_edit/add/delete，
     而库里存的是 update_config/add_member/...，两边对不上，一选就查空。
     改成从数据里取，以后新增类型也不会漏。
+
+    口径必须与 ``get_system_logs`` 完全一致（同样是 ``result='success'``）：
+    否则下拉里那个「（12 条）」和点进去看到的列表条数对不上，
+    用户只会以为筛选是坏的。
     """
+    success_only = SystemLog.result == "success"
     role_counts = dict(
         (await db.execute(
-            select(SystemLog.role, func.count()).group_by(SystemLog.role)
+            select(SystemLog.role, func.count()).where(success_only).group_by(SystemLog.role)
         )).all()
     )
     type_counts = (await db.execute(
-        select(SystemLog.log_type, func.count()).group_by(SystemLog.log_type)
+        select(SystemLog.log_type, func.count()).where(success_only).group_by(SystemLog.log_type)
     )).all()
 
     types = [

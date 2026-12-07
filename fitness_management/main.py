@@ -17,6 +17,7 @@ import fitness_management.models  # noqa: F401  导入models模块，确保模�
 from fitness_management.api.v1.router import (
     agent_router,
     appointments_router,
+    audit_router,
     coach_panel_router,
     coaches_router,
     consumptions_router,
@@ -54,6 +55,7 @@ app.include_router(equipment_router)         # /api/v1/equipment        器材�
 app.include_router(statistics_router)        # /api/v1/statistics       运营数据        y
 app.include_router(consumptions_router)      # /api/v1/consumption      消费记录        x
 app.include_router(system_router)            # /api/v1/system           系统配置、日志与字典r
+app.include_router(audit_router)             # /api/v1/system/audit     操作日志审计 r
 app.include_router(dashboard_router)         # /api/v1/dashboard        管理员数据大盘     y
 app.include_router(reception_router)         # /api/v1/reception        前台管理        x
 app.include_router(agent_router)             # /api/v1/agent            AI 助手（扣子令牌） r

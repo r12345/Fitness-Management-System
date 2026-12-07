@@ -44,6 +44,9 @@ from fitness_management.api.v1 import statistics
 system_router = APIRouter(prefix='/api/v1/system', tags=['系统配置、日志与字典'])
 from fitness_management.api.v1 import system
 
+audit_router = APIRouter(prefix='/api/v1/system/audit', tags=['系统审计'])
+from fitness_management.api.v1 import audit
+
 dashboard_router = APIRouter(prefix='/api/v1/dashboard', tags=['管理员数据大盘'])
 from fitness_management.api.v1 import dashboard
 

@@ -54,5 +54,36 @@ class Settings(BaseSettings):
     # https://api.coze.cn/api/permission/oauth2/account/{account_id}/token
     COZE_TOKEN_URL: str = "https://api.coze.cn/api/permission/oauth2/token"
 
+    # ---------- 审计 Agent 的模型（OpenAI 兼容协议）----------
+    # 三段链路里只有「还原」和「写说明」会用到模型，且都是可降级的旁路。
+    #
+    # 三种用法：
+    #   1) 什么都不填 → 走本机 Ollama（deepseek-r1:7b）。零成本、不联网。
+    #   2) 只填 AUDIT_LLM_API_KEY + AUDIT_LLM_PROVIDER → 走对应云服务。
+    #   3) 三个都写死（BASE_URL / MODEL / API_KEY）→ 走任何 OpenAI 兼容端点。
+    AUDIT_LLM_ENABLED: bool = True
+    # auto = 有 Key 就当云端（默认 openai 口径），没 Key 就用本机 ollama
+    AUDIT_LLM_PROVIDER: str = "auto"
+    # 留空表示按 provider 取默认值（见 core/audit/llm.py 的 PROVIDERS）
+    AUDIT_LLM_BASE_URL: str = ""
+    AUDIT_LLM_MODEL: str = ""
+    AUDIT_LLM_API_KEY: str = ""
+    # 下面四项留 0 表示「自动」：按本地/云端给不同默认值（见 llm.limits()）。
+    # 本地 7B 一次推理 10~20 秒，上限必须收紧；云端快一个数量级，可以放开。
+    #
+    # 单次调用超时（秒）
+    AUDIT_LLM_TIMEOUT: float = 0.0
+    # 一次请求里塞多少条日志去还原。太大 7B 会开始漏条
+    AUDIT_LLM_BATCH_SIZE: int = 0
+    # 单次扫描最多送多少行走模型。超出的不报错，
+    # 只是如实记进覆盖度「有 N 条未做模型补全」
+    AUDIT_LLM_MAX_ROWS: int = 0
+    # 一次扫描最多让模型为多少条「发现」写说明/取证（按严重度取前 N 条）
+    AUDIT_LLM_MAX_FINDINGS: int = 0
+    # Critic 打回后允许重写的轮数。0 表示「一次不成就退回模板」
+    AUDIT_LLM_MAX_ROUNDS: int = 2
+    # 是否允许模型为发现补充取证（Investigator）
+    AUDIT_LLM_ALLOW_PROBE: bool = True
+
 
 settings = Settings()

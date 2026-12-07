@@ -11,6 +11,7 @@ import StaffView from "../views/StaffView.vue";
 import CoursesView from "../views/CoursesView.vue";
 import EquipmentView from "../views/EquipmentView.vue";
 import SystemView from "../views/SystemView.vue";
+import AuditView from "../views/AuditView.vue";
 import MemberCenterView from "../views/MemberCenterView.vue";
 import CoachPanelView from "../views/CoachPanelView.vue";
 import AppointmentList from "../views/AppointmentList.vue";
@@ -83,6 +84,14 @@ const routes = [
         name: "system",
         component: SystemView,
         meta: { roles: ["admin"], title: "系统配置" }
+      },
+      {
+        path: "audit",
+        name: "audit",
+        component: AuditView,
+        // 审计结论等于「谁可能有问题」，只给超级管理员；
+        // 让教练或前台看到别人的操作画像本身就是一次越权（后端接口同样只放行 admin）。
+        meta: { roles: ["admin"], title: "系统审计" }
       },
       {
         path: "member",

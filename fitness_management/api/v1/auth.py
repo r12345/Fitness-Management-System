@@ -1,4 +1,6 @@
 """登录、退出、密码重置与个人信息接口。"""
+import logging
+
 from fastapi import Depends, HTTPException
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -16,6 +18,40 @@ from ...core.database import get_db
 from ...core.security import create_access_token, get_current_user
 from ...utils.res import success_response
 
+logger = logging.getLogger(__name__)
+
+
+async def _log_login_failure(db: AsyncSession, user_info: AuthRequest, reason: str,
+                             result: str = "failed") -> None:
+    """登录失败 / 被限流时留一条痕。
+
+    2026-11-30 之前这里什么都不记：成功才写日志，而失败走的是「HTTP 200 + message」
+    的返回，中间件按状态码也判不出来 —— 于是「有人连续试 8 次密码」
+    在库里一点痕迹都没有，限流触发了也查不到是谁。
+    失败那条才是爆破检测的原料，必须留。
+
+    只记账号、身份和原因，**不记密码**，也不记「密码错了几位」这种
+    能反推口令的信息。
+
+    必须自己 commit：本接口失败时返回的是普通 dict（会被 get_db 提交），
+    但 429 那条是抛 HTTPException，get_db 会 rollback —— 不先提交就一起丢了。
+    """
+    try:
+        await write_system_log(
+            db,
+            log_type="login_fail",
+            role=user_info.role,
+            user=user_info.username.strip(),
+            content=f"{role_label(user_info.role)}【{user_info.username.strip()}】登录失败：{reason}",
+            result=result,
+            target_type="account",
+            extra={"reason": reason},
+        )
+        await db.commit()
+    except Exception:
+        # 留痕是旁路，不能反过来把登录结果（尤其是「拒绝」）搞坏
+        logger.exception("登录失败留痕写入失败（本次登录结果不受影响）")
+
 
 @user_router.post('/login/')
 async def login(user_info:AuthRequest,db=Depends(get_db)):
@@ -25,6 +61,7 @@ async def login(user_info:AuthRequest,db=Depends(get_db)):
     guard_key = f"login:fail:{user_info.role}:{user_info.username.strip()}"
     if await count(guard_key) >= settings.LOGIN_FAIL_LIMIT:
         remain = await ttl_of(guard_key) or settings.LOGIN_FAIL_WINDOW_SECONDS
+        await _log_login_failure(db, user_info, "连续失败次数超限，已被限流", result="denied")
         raise HTTPException(
             status_code=429,
             detail=(
@@ -38,11 +75,13 @@ async def login(user_info:AuthRequest,db=Depends(get_db)):
 
     if flag1 is False:
         await incr(guard_key, settings.LOGIN_FAIL_WINDOW_SECONDS)
+        await _log_login_failure(db, user_info, "账号不存在")
         return {"message": "用户不存在"}
     # 登录用户
     user = await login_user(user_info, db)
     if user is None:
         await incr(guard_key, settings.LOGIN_FAIL_WINDOW_SECONDS)
+        await _log_login_failure(db, user_info, "密码错误或身份错误")
         return {"message": "密码错误或身份错误"}
     # 登录成功就把失败计数清掉：偶尔记错密码不该影响下次登录
     await reset(guard_key)
